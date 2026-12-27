@@ -1,0 +1,22 @@
+[package]
+name = "rustmc"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+# rm-libs: our copy of the bedrock-rs libraries (install.sh puts it there)
+bedrock = { path = "rm-libs/bedrock", features = ["network-tokio", "protocol-v766", "protocol-unknown"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "sync", "signal"] }
+uuid = "1"
+tracing = "0.1"
+tracing-subscriber = "0.3"
+base64 = "0.23"
+serde_json = "1"
+nbtx = { git = "https://github.com/bedrock-crustaceans/nbtx" }
+
+# Debug information is most of the link time and disk space; without it builds are faster.
+[profile.dev]
+debug = 0
+
+[profile.release]
+strip = true
