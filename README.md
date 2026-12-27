@@ -8,8 +8,8 @@
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/RustMc-Works/RustMc-BE/main/install.sh | bash
-cd ~/RustMc && cargo run --release
+cd ~/RustMc && ./start.sh
 ```
 
-فقط فایل‌های لازم برای اجرای سرور دانلود می‌شوند. اولین کامپایل طول می‌کشد.
+نصب‌کننده نسخهٔ آمادهٔ `nightly` را دانلود می‌کند. اگر برای دستگاهت نسخهٔ آماده نبود، خودش کامپایل می‌کند.
 

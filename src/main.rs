@@ -577,6 +577,10 @@ async fn run(cfg: Arc<Config>) -> Result<(), BoxError> {
 
 #[tokio::main]
 async fn main() {
+    if std::env::args().any(|arg| arg == "--version") {
+        println!("rustmc {}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
     init_logging();
     let cfg = match Config::from_env() {
         Ok(cfg) => Arc::new(cfg),

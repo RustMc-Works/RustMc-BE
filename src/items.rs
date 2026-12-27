@@ -64,6 +64,12 @@ pub fn data_file(name: &str) -> PathBuf {
     if let Ok(dir) = std::env::var("RUSTMC_DATA") {
         candidates.push(PathBuf::from(dir).join(name));
     }
+    // Next to the program: that is where a ready-made build keeps its data.
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        candidates.push(dir.join("data").join(name));
+    }
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     candidates.push(manifest.join("data").join(name));
     candidates.push(manifest.join(name));
@@ -73,7 +79,7 @@ pub fn data_file(name: &str) -> PathBuf {
         .iter()
         .find(|path| path.is_file())
         .cloned()
-        .unwrap_or_else(|| candidates.swap_remove(1))
+        .unwrap_or_else(|| PathBuf::from("data").join(name))
 }
 
 fn fnv1a32(bytes: &[u8]) -> i32 {
