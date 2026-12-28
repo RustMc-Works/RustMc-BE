@@ -4,6 +4,8 @@
 # It downloads the ready-made nightly build; where there is none, it compiles one.
 # Options:  ... | bash -s -- --build       compile on this device even if a build exists
 #           ... | bash -s -- --dir PATH    install folder (default ~/RustMc)
+# Update an install later with:  cd ~/RustMc && ./update.sh
+# A folder that has the sources (src/) gets the new sources as well.
 set -euo pipefail
 
 REPO="${RUSTMC_REPO:-RustMc-Works/RustMc-BE}"
@@ -113,6 +115,7 @@ install_prebuilt() {
         return 1
     fi
     mkdir -p "$DIR"
+    rm -f "$DIR/rustmc" # works even while the old server is running
     cp -R "$WORK/bin/." "$DIR/"
     ok
 }
@@ -280,6 +283,7 @@ compile() {
     progress "$total" "$total" end
     printf '  %sdone%s\n' "$G" "$N"
     step "Installing files"
+    rm -f "$DIR/rustmc"
     cp "${CARGO_TARGET_DIR:-$DIR/target}/release/rustmc" "$DIR/rustmc"
     printf '#!/bin/sh\ncd "$(dirname "$0")" && exec ./rustmc "$@"\n' >"$DIR/start.sh"
     chmod +x "$DIR/rustmc" "$DIR/start.sh"
@@ -313,6 +317,19 @@ download_data() {
     ok
 }
 
+# Leaves a one-word way to update this folder.
+write_updater() {
+    {
+        printf '#!/usr/bin/env bash\n# Updates this folder to the newest RustMc.  --build compiles on this device.\n'
+        printf 'here="$(cd "$(dirname "$0")" && pwd)"\n'
+        printf 'script="$(curl -fsSL https://raw.githubusercontent.com/%s/%s/install.sh)" || exit 1\n' "$REPO" "$REF"
+        printf 'exec bash -c "$script" install.sh --dir "$here" "$@"\n'
+    } >"$DIR/update.sh.new"
+    # Replaced in one step, because update.sh may be the script that is running.
+    chmod +x "$DIR/update.sh.new"
+    mv "$DIR/update.sh.new" "$DIR/update.sh"
+}
+
 main() {
     local from_source="${RUSTMC_FROM_SOURCE:-0}" prepare_only="${RUSTMC_PREPARE_ONLY:-0}" ready=0
     while [ $# -gt 0 ]; do
@@ -326,8 +343,19 @@ main() {
 
     printf '%s%sPreparing RustMc%s\n' "$B" "$M" "$N"
     check_system
+    local has_source=0
+    [ -f "$DIR/src/main.rs" ] && has_source=1
     if [ "$from_source" != 1 ] && [ "$prepare_only" != 1 ] && install_prebuilt; then
         ready=1
+        # A source folder gets the new sources too, ready for `cargo build`.
+        if [ "$has_source" = 1 ]; then
+            download_source
+            if have git; then
+                prepare_libs
+                android_fix
+                build_settings
+            fi
+        fi
     fi
     if [ "$ready" != 1 ]; then
         install_prerequisites
@@ -341,8 +369,9 @@ main() {
         download_crates
         compile
     fi
+    [ "$prepare_only" = 1 ] || write_updater
     printf '%s%sDone%s\n' "$B" "$G" "$N"
-    [ "$prepare_only" = 1 ] || printf 'Start the server: %scd %s && ./start.sh%s\n' "$B" "$DIR" "$N"
+    [ "$prepare_only" = 1 ] || printf 'Start the server: %scd %s && ./start.sh%s\nUpdate later with: %s./update.sh%s\n' "$B" "$DIR" "$N" "$B" "$N"
 }
 
 main "$@"

@@ -11,5 +11,11 @@ curl -fsSL https://raw.githubusercontent.com/RustMc-Works/RustMc-BE/main/install
 cd ~/RustMc && ./start.sh
 ```
 
+آپدیت:
+
+```bash
+cd ~/RustMc && ./update.sh
+```
+
 نصب‌کننده نسخهٔ آمادهٔ `nightly` را دانلود می‌کند. اگر برای دستگاهت نسخهٔ آماده نبود، خودش کامپایل می‌کند.
 
