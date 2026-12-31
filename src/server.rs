@@ -14,7 +14,7 @@ use tokio::sync::broadcast;
 use uuid::Uuid;
 
 use crate::Protocol;
-use crate::entities::{Entity, Inventory, Kind, Stack};
+use crate::entities::{Entity, Inventory, Kind, Shot, Stack};
 use crate::game::Mode;
 use crate::world::World;
 
@@ -95,16 +95,51 @@ pub enum Event {
         position: (f32, f32, f32),
         velocity: (f32, f32, f32),
     },
-    TntSpawn {
+    /// An entity that is not a dropped item: TNT, a projectile, a mob, a boat.
+    ActorSpawn {
         id: i64,
+        identifier: String,
         position: (f32, f32, f32),
         velocity: (f32, f32, f32),
-        fuse: u32,
+        /// Yaw and pitch in degrees.
+        rotation: (f32, f32),
+        fuse: Option<u32>,
+        variant: i32,
     },
     EntityMoved {
         id: i64,
         position: (f32, f32, f32),
+        rotation: (f32, f32),
         on_ground: bool,
+    },
+    /// The fuse of a TNT went on; the client blinks it.
+    EntityData {
+        id: i64,
+        fuse: u32,
+    },
+    Skin {
+        uuid: Uuid,
+        skin: SerializedSkin<Protocol>,
+        new_name: String,
+        old_name: String,
+    },
+    /// The same account joined again: this older connection must go.
+    Kick {
+        target: i64,
+    },
+    /// A player holds or wears something else now.
+    Equipment {
+        id: i64,
+    },
+    /// Knock a player back.
+    Motion {
+        target: i64,
+        motion: (f32, f32, f32),
+    },
+    /// Move a player (ender pearl); the position is where the feet go.
+    Teleport {
+        target: i64,
+        position: (f32, f32, f32),
     },
     EntityRemoved {
         id: i64,
@@ -151,6 +186,9 @@ pub struct Server {
     next_id: AtomicI64,
     inventories: Mutex<HashMap<i64, Inventory>>,
     entities: Mutex<Vec<Entity>>,
+    fires: Mutex<HashMap<(i32, i32, i32), u8>>,
+    /// Damage to entities, applied on the next tick.
+    damage: Mutex<Vec<(i64, f32)>>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -168,6 +206,8 @@ impl Server {
             next_id: AtomicI64::new(1),
             inventories: Mutex::new(HashMap::new()),
             entities: Mutex::new(Vec::new()),
+            fires: Mutex::new(HashMap::new()),
+            damage: Mutex::new(Vec::new()),
         })
     }
 
@@ -199,6 +239,7 @@ impl Server {
             kind,
             position,
             velocity,
+            rotation: (0.0, 0.0),
             age: 0,
             pickup_delay: delay,
         };
@@ -220,6 +261,58 @@ impl Server {
             sound: LevelSoundEventType::Ignite,
             position,
         });
+    }
+
+    /// Fires a projectile. `returns` is what comes back to the inventory on pickup.
+    pub fn shoot(&self, shot: Shot, owner: i64, position: (f32, f32, f32), velocity: (f32, f32, f32), returns: Option<Stack>) {
+        let kind = Kind::Shot { shot, owner, stuck: false, returns };
+        self.add_entity(kind, position, velocity, 0);
+    }
+
+    pub fn launch_rocket(&self, position: (f32, f32, f32)) {
+        self.add_entity(Kind::Rocket { life: 30 }, position, (0.0, 0.3, 0.0), 0);
+    }
+
+    pub fn place_creature(&self, identifier: &str, position: (f32, f32, f32), drop: Option<Stack>, variant: i32, health: f32) {
+        let kind = Kind::Creature { identifier: identifier.to_string(), health, drop, variant };
+        self.add_entity(kind, position, (0.0, 0.0, 0.0), 0);
+    }
+
+    pub fn damage_entity(&self, id: i64, amount: f32) {
+        lock(&self.damage).push((id, amount));
+    }
+
+    pub fn take_damage(&self) -> Vec<(i64, f32)> {
+        std::mem::take(&mut *lock(&self.damage))
+    }
+
+    pub fn add_fire(&self, position: (i32, i32, i32)) {
+        lock(&self.fires).insert(position, 0);
+    }
+
+    pub fn set_fire_age(&self, position: (i32, i32, i32), age: u8) {
+        if let Some(entry) = lock(&self.fires).get_mut(&position) {
+            *entry = age;
+        }
+    }
+
+    pub fn remove_fire(&self, position: (i32, i32, i32)) {
+        lock(&self.fires).remove(&position);
+    }
+
+    pub fn fire_count(&self) -> usize {
+        lock(&self.fires).len()
+    }
+
+    pub fn fires(&self) -> Vec<((i32, i32, i32), u8)> {
+        lock(&self.fires).iter().map(|(p, a)| (*p, *a)).collect()
+    }
+
+    /// Replaces what is known about a player (a new skin).
+    pub fn update_info(&self, info: Arc<PlayerInfo>) {
+        if let Some(entry) = lock(&self.players).get_mut(&info.id) {
+            entry.0 = info;
+        }
     }
 
     /// The entities a player who just joined must be shown.

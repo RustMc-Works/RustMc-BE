@@ -235,6 +235,88 @@ fn script(step: u32, runtime_id: u64, items: &[NetworkItemStackDescriptor]) -> V
     }
 }
 
+/// The "features" role: throwables, fireworks, a mob, fire on planks and TNT.
+fn features(step: u32, runtime_id: u64, table: &std::collections::HashMap<String, i32>, pig: u64) -> Vec<Protocol> {
+    use bedrock::protocol::v662::types::ItemReleaseTransactionData;
+    use bedrock::protocol::v662::enums::{ItemReleaseInventoryTransactionType, ItemUseOnActorInventoryTransactionType};
+    use bedrock::protocol::v662::types::ItemUseOnEntityTransactionData;
+    let stack = |item: &str, count: u16| NetworkItemStackDescriptor {
+        id: table[&format!("minecraft:{item}")],
+        stack_size: Some(count),
+        aux_value: Some(0),
+        net_id_variant: Some(None),
+        block_runtime_id: Some(if item == "oak_planks" { 0 } else { 0 }),
+        user_data_buffer: Some(vec![0; 10]),
+    };
+    let hold = |item: &str, count: u16, slot: i8| {
+        Protocol::MobEquipmentPacket(Box::new(bedrock::protocol::v662::packets::MobEquipmentPacket {
+            target_runtime_id: ActorRuntimeID(runtime_id),
+            item: stack(item, count),
+            slot,
+            selected_slot: slot,
+            container_id: bedrock::protocol::v662::enums::ContainerID(0),
+        }))
+    };
+    let use_item = |action: ItemUseInventoryTransactionType, x, y, z, held: NetworkItemStackDescriptor, slot: i32| {
+        let mut packet = destroy(x, y, z);
+        if let Protocol::InventoryTransactionPacket(t) = &mut packet
+            && let InventoryTransactionData::ItemUse(data) = &mut t.data
+        {
+            data.action_type = action;
+            data.hotbar_slot = slot;
+            data.held_item = held;
+            data.click_position = (0.5, 1.0, 0.5);
+        }
+        packet
+    };
+    let use_air = |item: &str, slot: i32| use_item(ItemUseInventoryTransactionType::Use, 0, 0, 0, stack(item, 1), slot);
+    let transaction = |data| {
+        Protocol::InventoryTransactionPacket(Box::new(InventoryTransactionPacket {
+            legacy_request_id: 0,
+            legacy_set_item_slots: None,
+            actions: vec![],
+            data,
+        }))
+    };
+    match step {
+        1 => vec![hold("firework_rocket", 64, 8), use_air("firework_rocket", 8)],
+        2 => vec![hold("snowball", 16, 8), use_air("snowball", 8)],
+        3 => vec![hold("trident", 1, 8), use_air("trident", 8)],
+        5 => vec![transaction(InventoryTransactionData::ItemRelease(ItemReleaseTransactionData {
+            action_type: ItemReleaseInventoryTransactionType::Release,
+            hotbar_slot: 8,
+            held_item: stack("trident", 1),
+            head_position: (0.5, 65.6, 0.5),
+        }))],
+        6 => vec![use_item(ItemUseInventoryTransactionType::Place, 3, 63, 0, stack("pig_spawn_egg", 1), 7)],
+        7 => (0..2)
+            .map(|_| transaction(InventoryTransactionData::ItemUseOnEntity(ItemUseOnEntityTransactionData {
+                actor_runtime_id: pig,
+                action_type: ItemUseOnActorInventoryTransactionType::Attack,
+                hotbar_slot: 6,
+                held_item: stack("diamond_sword", 1),
+                player_position: (0.5, 65.6, 0.5),
+                click_position: (0.0, 0.0, 0.0),
+            })))
+            .chain(std::iter::once(hold("diamond_sword", 1, 6)))
+            .collect(),
+        8 => vec![
+            // Planks on the ground, then fire on top of them.
+            use_item(ItemUseInventoryTransactionType::Place, -3, 63, 0, {
+                let mut planks = stack("oak_planks", 64);
+                planks.block_runtime_id = Some(0);
+                planks
+            }, 2),
+            use_item(ItemUseInventoryTransactionType::Place, -3, 64, 0, stack("flint_and_steel", 1), 5),
+        ],
+        10 => vec![
+            use_item(ItemUseInventoryTransactionType::Place, 5, 63, 2, stack("tnt", 64), 4),
+            use_item(ItemUseInventoryTransactionType::Place, 5, 64, 2, stack("flint_and_steel", 1), 5),
+        ],
+        _ => vec![],
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<(), BoxError> {
     let mut args = std::env::args().skip(1);
@@ -256,12 +338,16 @@ async fn main() -> Result<(), BoxError> {
     let started = Instant::now();
     let mut items: Vec<NetworkItemStackDescriptor> = Vec::new();
     let mut step = 0u32;
+    let mut table: std::collections::HashMap<String, i32> = Default::default();
+    let mut pig = 0u64;
+    let mut fuse_updates = 0u32;
     let mut last_step = Instant::now();
     let run_for = Duration::from_secs(match role.as_str() {
         "watcher" => 9,
         "dier" => 8,
         "digger" | "creative" => 8,
         "vanilla" => 12,
+        "features" => 16,
         _ => 6,
     });
 
@@ -273,10 +359,17 @@ async fn main() -> Result<(), BoxError> {
                 conn.send(&[packet]).await?;
             }
         }
+        if spawned && role == "features" && last_step.elapsed() >= Duration::from_millis(600) {
+            last_step = Instant::now();
+            step += 1;
+            for packet in features(step, runtime_id, &table, pig) {
+                conn.send(&[packet]).await?;
+            }
+        }
         if role == "vanilla" {
             // Items on the move send packets all the time, so do not wait for silence.
         }
-        let wait = if role == "vanilla" { 100 } else { 500 };
+        let wait = if role == "vanilla" || role == "features" { 100 } else { 500 };
         let Ok(batch) = timeout(Duration::from_millis(wait), conn.recv()).await else {
             if spawned && (role == "faller" || role == "dier") {
                 // Drop from a height onto the ground: the server must hurt (or kill) us.
@@ -379,6 +472,7 @@ async fn main() -> Result<(), BoxError> {
                 Protocol::StartGamePacket(start) => {
                     runtime_id = start.target_runtime_id.0;
                     println!("[{name}] StartGame: {} items in the item table", start.item_list.len());
+                    table = start.item_list.iter().map(|i| (i.name.clone(), i32::from(i.id))).collect();
                     conn.send(&[Protocol::RequestChunkRadiusPacket(Box::new(
                         RequestChunkRadiusPacket {
                             chunk_radius: 6,
@@ -413,13 +507,31 @@ async fn main() -> Result<(), BoxError> {
                     println!("[{name}] health is now {}", a.attribute_list[0].current_value);
                 }
                 Protocol::DeathInfoPacket(d) => println!("[{name}] death info: {}", d.death_cause_attack_name),
+                Protocol::UpdateBlockPacket(u) if role == "features" => {
+                    if step >= 8 && step < 10 {
+                        println!("[{name}] block {:?} -> {}", u.block_position, u.block_runtime_id as i32)
+                    }
+                }
                 Protocol::UpdateBlockPacket(u) if role != "vanilla" || (step < 6) => {
                     println!("[{name}] block update: {:?} -> {}", u.block_position, u.block_runtime_id as i32)
                 }
                 Protocol::AddItemActorPacket(a) => println!(
                     "[{name}] item entity {}: item {} x{:?}", a.target_runtime_id.0, a.item.id, a.item.stack_size
                 ),
-                Protocol::AddActorPacket(a) => println!("[{name}] entity {}: {}", a.target_runtime_id.0, a.actor_type),
+                Protocol::AddActorPacket(a) => {
+                    println!("[{name}] entity {}: {} at {:?}", a.target_runtime_id.0, a.actor_type, a.position);
+                    if a.actor_type == "minecraft:pig" {
+                        pig = a.target_runtime_id.0;
+                    }
+                }
+                Protocol::SetActorDataPacket(_) if role == "features" && step >= 10 => fuse_updates += 1,
+                Protocol::PlayerListPacket(list) => {
+                    if let bedrock::protocol::v662::packets::PlayerListPacket::Add { add_player_list, .. } = list.as_ref() {
+                        let names: Vec<String> = add_player_list.iter().map(|e| e.player_name.clone()).collect();
+                        println!("[{name}] player list adds: {names:?}")
+                    }
+                }
+                Protocol::ItemComponentPacket(p) => println!("[{name}] item components: {}", p.items.len()),
                 Protocol::TakeItemActorPacket(t) => println!("[{name}] picked up entity {}", t.item_runtime_id.0),
                 Protocol::InventorySlotPacket(i) => println!(
                     "[{name}] slot {} is now item {} x{:?}", i.slot, i.item.id, i.item.stack_size
@@ -451,6 +563,9 @@ async fn main() -> Result<(), BoxError> {
                 _ => {}
             }
         }
+    }
+    if role == "features" {
+        println!("[{name}] TNT data updates: {fuse_updates}");
     }
     println!("[{name}] received: {seen:?}");
     conn.close().await;

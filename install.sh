@@ -172,9 +172,25 @@ download_source() {
     ok
 }
 
+# bedrock-rs writes one tint colour per skin piece; the client expects a list.
+patch_libs() {
+    local file="$DIR/rm-libs/crates/network/versions/v662/src/types/serialized_skin.rs"
+    if [ -f "$file" ] && grep -q '^    pub piece_tint_color: String,$' "$file"; then
+        awk '/^    pub piece_tint_color: String,$/ {
+                print "    #[vec_repr(u32)]"
+                print "    #[vec_endianness(le)]"
+                print "    pub piece_tint_colors: Vec<String>,"
+                next
+            } { print }' "$file" >"$file.new"
+        mv "$file.new" "$file"
+    fi
+    [ -f "$file" ] && grep -q 'pub piece_tint_colors: Vec<String>,' "$file" || die "the skin fix did not apply"
+}
+
 prepare_libs() {
     step "Preparing rm-libs"
     if [ -f "$DIR/rm-libs/Cargo.toml" ]; then
+        patch_libs
         note "already there"
         return
     fi
@@ -188,6 +204,7 @@ prepare_libs() {
         run git -C "$tmp" checkout -q FETCH_HEAD || die "could not download the libraries"
     rm -rf "$tmp/.git"
     mv "$tmp" "$DIR/rm-libs"
+    patch_libs
     ok
 }
 

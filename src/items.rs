@@ -15,7 +15,7 @@ use std::sync::OnceLock;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use bedrock::protocol::v662::packets::{CreativeContentPacket, WriteEntry};
+use bedrock::protocol::v662::packets::{CreativeContentPacket, ItemComponentPacket, ItemsEntry, WriteEntry};
 use bedrock::protocol::v662::types::{ItemData, NetworkItemInstanceDescriptor, NetworkItemStackDescriptor};
 use serde_json::Value;
 use tracing::{info, warn};
@@ -250,6 +250,22 @@ impl Items {
             block_runtime_id: Some(self.item_blocks.get(name).copied().unwrap_or(0)),
             user_data_buffer: Some(user_data(None)),
         })
+    }
+
+    /// The official server marks some vanilla items as "component based" and lists them
+    /// in this packet with empty data; without the entry a client may not draw them.
+    pub fn component_packet(&self) -> Protocol {
+        Protocol::ItemComponentPacket(Box::new(ItemComponentPacket {
+            items: self
+                .list
+                .iter()
+                .filter(|item| item.is_component_based)
+                .map(|item| ItemsEntry {
+                    component_item_name: item.name.clone(),
+                    component_data: HashMap::new(),
+                })
+                .collect(),
+        }))
     }
 
     /// The full name of an item ID.

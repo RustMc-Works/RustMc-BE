@@ -32,6 +32,8 @@ pub struct Blocks {
     by_name: HashMap<String, Vec<usize>>,
     hardness: HashMap<String, f32>,
     blast: HashMap<String, f32>,
+    /// How readily a block burns away, and how readily it catches fire.
+    flammable: HashMap<String, (u16, u16)>,
 }
 
 // ------------------------------------------------------------------ loading
@@ -197,6 +199,11 @@ impl Blocks {
                 if let Some(h) = props["hardness"].as_f64() {
                     blocks.hardness.insert(name.clone(), h as f32);
                 }
+                let burn = props["flammability"].as_u64().unwrap_or(0) as u16;
+                let catch = props["flameEncouragement"].as_u64().unwrap_or(0) as u16;
+                if burn > 0 || catch > 0 {
+                    blocks.flammable.insert(name.clone(), (burn, catch));
+                }
                 if let Some(b) = props["blastResistance"].as_f64() {
                     blocks.blast.insert(name, b as f32);
                 }
@@ -261,6 +268,18 @@ impl Blocks {
                 _ => 1.0,
             },
         }
+    }
+
+    pub fn flammability(&self, hash: i32) -> u16 {
+        self.state(hash)
+            .and_then(|s| self.flammable.get(&s.name))
+            .map_or(0, |f| f.0)
+    }
+
+    pub fn flame_odds(&self, hash: i32) -> u16 {
+        self.state(hash)
+            .and_then(|s| self.flammable.get(&s.name))
+            .map_or(0, |f| f.1)
     }
 
     pub fn blast_resistance(&self, hash: i32) -> f32 {
@@ -536,6 +555,8 @@ fn placed_block(item: &str) -> Option<String> {
         "lava_bucket" => "lava",
         "powder_snow_bucket" => "powder_snow",
         "oak_sign" => "standing_sign",
+        "dark_oak_sign" => "darkoak_standing_sign",
+        "chain" | "frame" | "glow_frame" | "nether_sprouts" => item,
         "nether_wart" | "kelp" | "cake" | "cauldron" | "brewing_stand" | "flower_pot" | "hopper"
         | "campfire" | "soul_campfire" | "bed" => item,
         other if other.ends_with("_door") => other,

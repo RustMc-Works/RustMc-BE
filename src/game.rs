@@ -9,9 +9,6 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use base64::Engine;
-use base64::engine::general_purpose::STANDARD;
-use bedrock::auth::ClientData;
 use bedrock::network::tokio::Connection;
 use bedrock::protocol::v662::enums::{
     InventorySourceType, ActorEvent, BuildPlatform, CommandPermissionLevel, ContainerID, ContainerType, GameType,
@@ -19,16 +16,17 @@ use bedrock::protocol::v662::enums::{
     TextPacketType,
 };
 use bedrock::protocol::v685::enums::ActorDataIDs;
+use bedrock::protocol::v712::packets::MobArmorEquipmentPacket;
 use bedrock::protocol::v662::packets::{
-    ActorEventPacket, AddActorPacket, AddItemActorPacket, AddPlayerListEntry, AddPlayerPacket, ContainerOpenPacket, DeathInfoPacket,
+    ActorEventPacket, MobEquipmentPacket, PlayerSkinPacket, SetActorMotionPacket, AddActorPacket, AddItemActorPacket, AddPlayerListEntry, AddPlayerPacket, ContainerOpenPacket, DeathInfoPacket,
     InteractAction, LevelEventPacket, LevelSoundEventPacket, MoveActorAbsolutePacket, TakeItemActorPacket, MovePlayerPacket, PlayerListPacket, RespawnPacket,
     RemoveActorPacket, SetActorDataPacket, SetPlayerGameTypePacket, UpdateAbilitiesPacket,
     UpdateBlockPacket,
 };
 use bedrock::protocol::v662::types::{
     ActorRuntimeID, ActorUniqueID, DataItem, NetworkBlockPosition, NetworkItemStackDescriptor,
-    PersonaPiecesEntry, PropertySyncData, SerializedAbilitiesData, SerializedAbilitiesLayer,
-    SerializedLayer, SerializedSkin, MoveActorAbsoluteData, InventoryAction,
+    PropertySyncData, SerializedAbilitiesData, SerializedAbilitiesLayer,
+    SerializedLayer, MoveActorAbsoluteData, InventoryAction,
 };
 use bedrock::protocol::v712::enums::ContainerEnumName;
 use bedrock::protocol::v729::packets::{AttributeData, UpdateAttributesPacket};
@@ -37,8 +35,15 @@ use bedrock::protocol::v748::packets::{InventoryContentPacket, InventorySlotPack
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
+mod actions;
+mod skin;
+pub use skin::skin_from_client_data;
+
 use crate::blocks::{self, Prop};
 use crate::entities::{Inventory, MINED_DELAY, SLOTS, Stack, THROWN_DELAY, TNT_FUSE};
+const WINDOW_ARMOR: i32 = 120;
+/// Metadata bit of an actor that is using an item (drawing a bow, aiming a trident).
+const FLAG_USING_ITEM: i64 = 1 << 4;
 use crate::items;
 use bedrock::protocol::v766::enums::LevelSoundEventType;
 use crate::server::{Animation, Event, PlayerInfo, PlayerState, Server};
@@ -404,7 +409,7 @@ pub async fn send_creative(conn: &mut Connection<Protocol>) -> Result<(), BoxErr
     if !items.is_loaded() {
         return Ok(());
     }
-    conn.send(&[items.creative_packet()]).await?;
+    conn.send(&[items.component_packet(), items.creative_packet()]).await?;
     debug!("sent the creative item list");
     Ok(())
 }
@@ -479,30 +484,126 @@ fn item_entity_packet(id: i64, stack: &Stack, position: (f32, f32, f32), velocit
     }))
 }
 
-fn tnt_packet(id: i64, position: (f32, f32, f32), velocity: (f32, f32, f32), fuse: u32) -> Protocol {
+fn actor_data_flags(extra: i64) -> i64 {
+    (1 << FLAG_HAS_COLLISION) | (1 << FLAG_AFFECTED_BY_GRAVITY) | extra
+}
+
+/// TNT, projectiles, mobs, boats: everything that is not a dropped item.
+fn actor_packet(
+    id: i64,
+    identifier: &str,
+    position: (f32, f32, f32),
+    velocity: (f32, f32, f32),
+    (yaw, pitch): (f32, f32),
+    fuse: Option<u32>,
+    variant: i32,
+) -> Protocol {
     use bedrock::protocol::v662::enums::DataItemType as T;
-    // "Ignited" makes the block flash.
-    let flags: i64 = (1 << 10) | (1 << FLAG_HAS_COLLISION) | (1 << FLAG_AFFECTED_BY_GRAVITY);
+    let mut data = Vec::new();
+    let mut extra = 1 << FLAG_BREATHING;
+    if let Some(fuse) = fuse {
+        extra |= 1 << 10; // ignited: the block flashes
+        data.push(item(ActorDataIDs::FuseTime, T::Int(fuse as i32)));
+    }
+    data.insert(0, item(ActorDataIDs::Reserved0, T::Int64(actor_data_flags(extra))));
+    // The size decides where the client can hit it.
+    let (width, height) = match identifier {
+        "minecraft:tnt" => (0.98, 0.98),
+        "minecraft:boat" | "minecraft:chest_boat" => (1.4, 0.455),
+        "minecraft:armor_stand" => (0.5, 1.975),
+        "minecraft:pig" => (0.9, 0.9),
+        "minecraft:cow" | "minecraft:sheep" => (0.9, 1.3),
+        "minecraft:chicken" => (0.6, 0.8),
+        other if other.ends_with("minecart") => (0.98, 0.7),
+        "minecraft:arrow" | "minecraft:thrown_trident" | "minecraft:snowball" | "minecraft:egg"
+        | "minecraft:ender_pearl" | "minecraft:fireworks_rocket" => (0.25, 0.25),
+        _ => (0.6, 1.8),
+    };
+    data.push(item(ActorDataIDs::Reserved053, T::Float(width)));
+    data.push(item(ActorDataIDs::Reserved054, T::Float(height)));
+    if variant != 0 {
+        data.push(item(ActorDataIDs::Variant, T::Int(variant)));
+    }
     Protocol::AddActorPacket(Box::new(AddActorPacket {
         target_actor_id: ActorUniqueID(id),
         target_runtime_id: ActorRuntimeID(id as u64),
-        actor_type: "minecraft:tnt".to_string(),
+        actor_type: identifier.to_string(),
         position,
         velocity,
-        rotation: (0.0, 0.0),
-        y_head_rotation: 0.0,
-        y_body_rotation: 0.0,
+        rotation: (pitch, yaw),
+        y_head_rotation: yaw,
+        y_body_rotation: yaw,
         attributes: vec![],
-        actor_data: vec![
-            item(ActorDataIDs::Reserved0, T::Int64(flags)),
-            item(ActorDataIDs::FuseTime, T::Int(fuse as i32)),
-        ],
+        actor_data: data,
         synced_properties: PropertySyncData {
             int_entries_list: vec![],
             float_entries_list: vec![],
         },
         actor_links: vec![],
     }))
+}
+
+/// The packet that shows an entity, from its spawn event.
+fn entity_packet(event: &Event) -> Option<Protocol> {
+    match event {
+        Event::ItemSpawn { id, stack, position, velocity } => {
+            Some(item_entity_packet(*id, stack, *position, *velocity))
+        }
+        Event::ActorSpawn { id, identifier, position, velocity, rotation, fuse, variant } => {
+            Some(actor_packet(*id, identifier, *position, *velocity, *rotation, *fuse, *variant))
+        }
+        _ => None,
+    }
+}
+
+fn data_packet(id: i64, data: Vec<DataItem<Protocol>>) -> Protocol {
+    Protocol::SetActorDataPacket(Box::new(SetActorDataPacket {
+        target_runtime_id: ActorRuntimeID(id as u64),
+        actor_data: data,
+        synced_properties: PropertySyncData {
+            int_entries_list: vec![],
+            float_entries_list: vec![],
+        },
+        tick: 0,
+    }))
+}
+
+/// The player's own metadata, with or without the "using an item" bit.
+fn metadata_packet_using(id: i64, name: &str, using: bool) -> Protocol {
+    use bedrock::protocol::v662::enums::DataItemType as T;
+    let mut data = player_metadata(name);
+    if using
+        && let T::Int64(flags) = data[0].data_item_type
+    {
+        data[0].data_item_type = T::Int64(flags | FLAG_USING_ITEM);
+    }
+    data_packet(id, data)
+}
+
+/// What others see in a player's hands and on their body.
+fn equipment_packets(id: i64, inventory: &Inventory) -> Vec<Protocol> {
+    let hand = |stack: &Stack, slot: i8, container: i8| {
+        Protocol::MobEquipmentPacket(Box::new(MobEquipmentPacket {
+            target_runtime_id: ActorRuntimeID(id as u64),
+            item: stack.to_net(),
+            slot,
+            selected_slot: slot,
+            container_id: ContainerID(container),
+        }))
+    };
+    let [head, torso, legs, feet] = &inventory.armor;
+    vec![
+        hand(inventory.held_stack(), inventory.held as i8, WINDOW_INVENTORY as i8),
+        hand(&inventory.offhand, 0, WINDOW_OFFHAND as i8),
+        Protocol::MobArmorEquipmentPacket(Box::new(MobArmorEquipmentPacket {
+            target_runtime_id: ActorRuntimeID(id as u64),
+            head: head.to_net(),
+            torso: torso.to_net(),
+            legs: legs.to_net(),
+            feet: feet.to_net(),
+            body: empty_item(),
+        })),
+    ]
 }
 
 fn sound_packet(sound: LevelSoundEventType, position: (f32, f32, f32)) -> Protocol {
@@ -517,47 +618,6 @@ fn sound_packet(sound: LevelSoundEventType, position: (f32, f32, f32)) -> Protoc
 }
 
 // --------------------------------------------------------------- skin and list
-
-fn decode(text: &str) -> Vec<u8> {
-    STANDARD.decode(text.trim()).unwrap_or_default()
-}
-
-fn decode_text(text: &str) -> String {
-    String::from_utf8(decode(text)).unwrap_or_default()
-}
-
-/// Turns the skin the client sent at login into the packet form. Persona pieces are left
-/// out: the client also sends the finished skin image, which is enough to show the player.
-pub fn skin_from_client_data(data: &ClientData) -> SerializedSkin<Protocol> {
-    let skin_image = decode(&data.skin_data);
-    let cape_image = decode(&data.cape_data);
-    SerializedSkin {
-        skin_id: data.skin_id.clone(),
-        play_fab_id: data.play_fab_id.clone(),
-        skin_resource_patch: decode_text(&data.skin_resource_patch),
-        skin_image_width: data.skin_image_width.max(0) as u32,
-        skin_image_height: data.skin_image_height.max(0) as u32,
-        skin_image_bytes: skin_image,
-        animations: vec![],
-        cape_image_width: data.cape_image_width.max(0) as u32,
-        cape_image_height: data.cape_image_height.max(0) as u32,
-        cape_image_bytes: cape_image,
-        geometry_data: decode_text(&data.skin_geometry),
-        geometry_data_engine_version: data.skin_geometry_version.clone(),
-        animation_data: decode_text(&data.skin_animation_data),
-        cape_id: data.cape_id.clone(),
-        full_id: Uuid::new_v4().to_string(),
-        arm_size: data.arm_size.clone(),
-        skin_color: data.skin_colour.clone(),
-        persona_pieces: Vec::<PersonaPiecesEntry>::new(),
-        piece_tint_colors: vec![],
-        is_premium_skin: data.premium_skin,
-        is_persona_skin: false,
-        is_persona_cape_on_classic_skin: data.cape_on_classic_skin,
-        is_primary_user: true,
-        overrides_player_appearance: data.override_skin,
-    }
-}
 
 fn build_platform(device_os: i32) -> BuildPlatform {
     match device_os {
@@ -743,6 +803,10 @@ pub struct Session {
     /// The block the player is digging, so the crack overlay can be shown and removed.
     digging: Option<(i32, i32, i32)>,
     sneaking: bool,
+    /// Since when a bow or trident is drawn.
+    using: Option<Instant>,
+    last_attacked: Option<Instant>,
+    last_rocket: Option<Instant>,
 }
 
 impl Session {
@@ -766,6 +830,9 @@ impl Session {
             flying: mode.is_spectator(),
             digging: None,
             sneaking: false,
+            using: None,
+            last_attacked: None,
+            last_rocket: None,
         }
     }
 
@@ -856,12 +923,22 @@ impl Session {
                 use bedrock::protocol::v662::types::InventoryTransactionData as Data;
                 match &transaction.data {
                     Data::ItemUse(data) => self.item_use(conn, server, data).await?,
+                    Data::ItemRelease(data) => {
+                        use bedrock::protocol::v662::enums::ItemReleaseInventoryTransactionType as Release;
+                        if matches!(data.action_type, Release::Release) {
+                            self.release(conn, server, Stack::from_net(&data.held_item)).await?;
+                        }
+                    }
+                    Data::ItemUseOnEntity(data) => {
+                        self.use_on_entity(server, data.actor_runtime_id as i64, &data.action_type);
+                    }
                     Data::Normal => {
                         self.inventory_transaction(conn, server, &transaction.actions).await?;
                     }
                     _ => {}
                 }
             }
+            Protocol::PlayerSkinPacket(skin) => self.change_skin(server, skin),
             Protocol::MobEquipmentPacket(held) => {
                 let stack = Stack::from_net(&held.item);
                 let window = i32::from(held.container_id.0);
@@ -876,6 +953,7 @@ impl Session {
                         inventory.offhand = stack;
                     }
                 });
+                server.publish(Event::Equipment { id: self.info.id });
             }
             Protocol::RequestChunkRadiusPacket(request) => {
                 let wanted = world::accepted_radius(request.chunk_radius);
@@ -933,15 +1011,15 @@ impl Session {
             Event::Moved { id, state } if *id != self.info.id && self.spawned => {
                 Some(move_packet(*id, state))
             }
-            &Event::EntityMoved { id, position, on_ground } if self.spawned => Some(
+            &Event::EntityMoved { id, position, rotation: (yaw, pitch), on_ground } if self.spawned => Some(
                 Protocol::MoveActorAbsolutePacket(Box::new(MoveActorAbsolutePacket {
                     move_data: MoveActorAbsoluteData {
                         actor_runtime_id: ActorRuntimeID(id as u64),
                         header: i8::from(on_ground),
                         position,
-                        rotation_x: 0,
-                        rotation_y: 0,
-                        rotation_y_head: 0,
+                        rotation_x: (pitch / 360.0 * 256.0) as i32 as i8,
+                        rotation_y: (yaw / 360.0 * 256.0) as i32 as i8,
+                        rotation_y_head: (yaw / 360.0 * 256.0) as i32 as i8,
                     },
                 })),
             ),
@@ -982,6 +1060,8 @@ impl Session {
         event: Event,
     ) -> Result<(), BoxError> {
         match event {
+            // The totem of this player was shown when it was used.
+            Event::Animate { id, animation: Animation::Totem } if id == self.info.id => {}
             Event::Animate { id, animation } => {
                 let event = match animation {
                     Animation::Hurt => ActorEvent::Hurt,
@@ -1010,8 +1090,48 @@ impl Session {
             Event::ItemSpawn { id, stack, position, velocity } if self.spawned => {
                 conn.send(&[item_entity_packet(id, &stack, position, velocity)]).await?;
             }
-            Event::TntSpawn { id, position, velocity, fuse } if self.spawned => {
-                conn.send(&[tnt_packet(id, position, velocity, fuse)]).await?;
+            event @ Event::ActorSpawn { .. } if self.spawned => {
+                if let Some(packet) = entity_packet(&event) {
+                    conn.send(&[packet]).await?;
+                }
+            }
+            Event::EntityData { id, fuse } if self.spawned => {
+                use bedrock::protocol::v662::enums::DataItemType as T;
+                let flags = actor_data_flags((1 << FLAG_BREATHING) | (1 << 10));
+                conn.send(&[data_packet(id, vec![
+                    item(ActorDataIDs::Reserved0, T::Int64(flags)),
+                    item(ActorDataIDs::FuseTime, T::Int(fuse as i32)),
+                ])])
+                .await?;
+            }
+            Event::Skin { uuid, skin, new_name, old_name } => {
+                conn.send(&[Protocol::PlayerSkinPacket(Box::new(PlayerSkinPacket {
+                    uuid,
+                    serialized_skin: skin,
+                    new_skin_name: new_name,
+                    old_skin_name: old_name,
+                    trusted_marketplace_skin: true,
+                }))])
+                .await?;
+            }
+            Event::Kick { target } if target == self.info.id => {
+                return Err("the same account joined from another connection".into());
+            }
+            Event::Equipment { id } if id != self.info.id && self.spawned => {
+                if let Some(inventory) = server.with_inventory(id, |inventory| inventory.clone()) {
+                    conn.send(&equipment_packets(id, &inventory)).await?;
+                }
+            }
+            Event::Motion { target, motion } if target == self.info.id => {
+                conn.send(&[Protocol::SetActorMotionPacket(Box::new(SetActorMotionPacket {
+                    target_runtime_id: ActorRuntimeID(target as u64),
+                    motion,
+                    server_tick: 0,
+                }))])
+                .await?;
+            }
+            Event::Teleport { target, position } if target == self.info.id && !self.dead => {
+                self.teleport(conn, server, position).await?;
             }
             Event::EntityRemoved { id } => {
                 conn.send(&[Protocol::RemoveActorPacket(Box::new(RemoveActorPacket {
@@ -1063,10 +1183,13 @@ impl Session {
                     Protocol::RemoveActorPacket(Box::new(RemoveActorPacket {
                         target_actor_id: ActorUniqueID(id),
                     })),
-                    player_list_remove(uuid),
                     system_message(&format!("§e{name} left the game")),
                 ])
                 .await?;
+                // The same account may be back already: keep its list entry then.
+                if uuid != self.info.uuid {
+                    conn.send(&[player_list_remove(uuid)]).await?;
+                }
             }
             _ => {}
         }
@@ -1091,6 +1214,9 @@ impl Session {
         for (other, state) in server.others(self.info.id) {
             if state.spawned {
                 packets.push(add_player_packet(&other, &state));
+                if let Some(inventory) = server.with_inventory(other.id, |inventory| inventory.clone()) {
+                    packets.extend(equipment_packets(other.id, &inventory));
+                }
             }
         }
         if !packets.is_empty() {
@@ -1100,13 +1226,7 @@ impl Session {
         let entities: Vec<Protocol> = server
             .entities()
             .iter()
-            .map(|entity| match entity.spawn_event() {
-                Event::TntSpawn { id, position, velocity, fuse } => tnt_packet(id, position, velocity, fuse),
-                Event::ItemSpawn { id, stack, position, velocity } => {
-                    item_entity_packet(id, &stack, position, velocity)
-                }
-                _ => unreachable!("entities spawn as items or TNT"),
-            })
+            .filter_map(|entity| entity_packet(&entity.spawn_event()))
             .collect();
         if !entities.is_empty() {
             conn.send(&entities).await?;
@@ -1361,6 +1481,21 @@ impl Session {
         if !self.takes_damage() {
             return Ok(());
         }
+        // Hits from others are ignored for half a second, as in vanilla.
+        if death_message == "death.attack.player" {
+            if self.last_attacked.is_some_and(|at| at.elapsed() < Duration::from_millis(500)) {
+                return Ok(());
+            }
+            self.last_attacked = Some(Instant::now());
+        }
+        // Armor softens everything but falls and the void.
+        let armored = !matches!(death_message, "death.attack.fall" | "death.attack.outOfWorld");
+        let points: f32 = if armored {
+            self.inventory(server).armor.iter().map(|piece| actions::armor_points(piece.name())).sum()
+        } else {
+            0.0
+        };
+        let amount = amount * (1.0 - points.min(20.0) / 25.0);
         self.health = (self.health - amount).max(0.0);
         debug!("{} took {amount} damage, health {}", self.info.name, self.health);
         // A totem in either hand prevents death, except in the void.
@@ -1448,6 +1583,34 @@ impl Session {
         Ok(())
     }
 
+    /// Moves the player (ender pearl), which costs five health.
+    async fn teleport(
+        &mut self,
+        conn: &mut Connection<Protocol>,
+        server: &Server,
+        (x, y, z): (f32, f32, f32),
+    ) -> Result<(), BoxError> {
+        self.state.position = (x, y, z);
+        server.update_state(self.info.id, self.state);
+        self.fall.reset();
+        conn.send(&[Protocol::MovePlayerPacket(Box::new(MovePlayerPacket {
+            player_runtime_id: ActorRuntimeID(self.info.id as u64),
+            position: (x, y + EYE_OFFSET, z),
+            rotation: (self.state.pitch, self.state.yaw),
+            y_head_rotation: self.state.head_yaw,
+            position_mode: PlayerPositionMode::Teleport {
+                teleportation_cause: 0,
+                source_actor_type: 0,
+            },
+            on_ground: false,
+            riding_runtime_id: ActorRuntimeID(0),
+            tick: 0,
+        }))])
+        .await?;
+        self.follow_with_chunks(conn, server).await?;
+        self.damage(conn, server, 5.0, "death.attack.fall").await
+    }
+
     /// Called once a second: health regeneration and the void.
     pub async fn tick(
         &mut self,
@@ -1506,12 +1669,16 @@ impl Session {
         }
         info!("{} was saved by a totem", self.info.name);
         let inventory = self.inventory(server);
-        conn.send(&inventory_packets(&inventory)).await?;
+        let mut packets = vec![
+            event_packet(self.info.id, ActorEvent::TalismanActivate),
+            level_event(LEVEL_SOUND_TOTEM, self.eyes(), 0),
+        ];
+        packets.extend(inventory_packets(&inventory));
+        conn.send(&packets).await?;
         server.publish(Event::Animate {
             id: self.info.id,
             animation: Animation::Totem,
         });
-        conn.send(&[level_event(LEVEL_SOUND_TOTEM, self.eyes(), 0)]).await?;
         Ok(true)
     }
 
@@ -1525,7 +1692,7 @@ impl Session {
             return Ok(());
         };
         let (x, y, z) = self.state.position;
-        for stack in old.slots.into_iter().chain([old.offhand]) {
+        for stack in old.slots.into_iter().chain(old.armor).chain([old.offhand]) {
             let velocity = (blocks::random() * 0.3 - 0.15, 0.3, blocks::random() * 0.3 - 0.15);
             server.drop_item(stack, (x, y + 0.5, z), velocity, THROWN_DELAY);
         }
@@ -1562,6 +1729,8 @@ impl Session {
                             inventory.slots[slot] = to;
                         } else if *window == WINDOW_OFFHAND {
                             inventory.offhand = to;
+                        } else if *window == WINDOW_ARMOR && slot < 4 {
+                            inventory.armor[slot] = to;
                         }
                     }
                     InventorySourceType::WorldInteraction(_) => thrown.push(to),
@@ -1585,6 +1754,7 @@ impl Session {
             debug!("{} threw {} x{}", self.info.name, stack.name(), stack.count);
             server.drop_item(stack, (x, y + 1.3, z), velocity, THROWN_DELAY);
         }
+        server.publish(Event::Equipment { id: self.info.id });
         let _ = conn;
         Ok(())
     }
@@ -1625,7 +1795,10 @@ impl Session {
                 };
                 self.use_on_block(conn, server, position, click, held).await?;
             }
-            Action::Use => {}
+            Action::Use => {
+                let held = Stack::from_net(&data.held_item);
+                self.use_in_air(conn, server, held).await?;
+            }
         }
         Ok(())
     }
@@ -1754,6 +1927,11 @@ impl Session {
         if held.is_empty() {
             return Ok(());
         }
+        if self.tool_on_block(conn, server, (x, y, z), click.face, &held).await?
+            || self.spawn_from_item(conn, server, (x, y, z), click, &held).await?
+        {
+            return Ok(());
+        }
         let (dx, dy, dz) = match click.face {
             0 => (0, -1, 0),
             1 => (0, 1, 0),
@@ -1811,6 +1989,9 @@ impl Session {
             for &((px, py, pz), hash) in &placements {
                 server.world().set_block(px, py, pz, hash);
                 self.publish_block(server, px, py, pz, hash);
+                if registry.name(hash) == "fire" {
+                    server.add_fire((px, py, pz));
+                }
             }
             debug!("{} placed {item} at {target:?}", self.info.name);
             if item != "flint_and_steel" {

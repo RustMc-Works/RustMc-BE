@@ -1,6 +1,7 @@
 // RustMc: adapted from bedrock-rs `examples/server.rs` (Apache-2.0), ported to protocol 766.
 mod blocks;
 mod entities;
+mod fire;
 mod game;
 mod items;
 mod server;
@@ -293,6 +294,14 @@ async fn join_world(
     game::send_creative(conn).await?;
     game::send_player_setup(conn, info, mode).await?;
 
+    // The same account still connected (a crashed game): drop the old session first.
+    for (old, _) in server.others(info.id) {
+        // Like vanilla, one name is online once.
+        if old.uuid == info.uuid || old.name == info.name {
+            server.publish(Event::Kick { target: old.id });
+            leave(server, &old);
+        }
+    }
     // The player list holds everybody already online and the player itself; the skin the
     // client sees on its own arm comes from this list.
     let state = PlayerState {
@@ -444,7 +453,9 @@ async fn handle_connection(unknown_conn: Connection<Unknown>, cfg: Arc<Config>, 
     let name = sanitize(&identity.display_name);
     let info = Arc::new(PlayerInfo {
         id: server.allocate_id(),
-        uuid: Uuid::new_v4(),
+        // The account's own ID: with another one the client lists itself twice and does
+        // not find its skin.
+        uuid: identity.identity.as_deref().and_then(|text| Uuid::parse_str(text).ok()).unwrap_or_else(Uuid::new_v4),
         name: name.clone(),
         xuid: identity.xuid.chars().filter(char::is_ascii_digit).take(20).collect(),
         platform_chat_id: String::new(),
